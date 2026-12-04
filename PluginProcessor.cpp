@@ -445,6 +445,7 @@ void CP1AudioProcessor::setCurrentProgram(int index)
     currentProgram = index;
     Presets::applyFactory(*this, index);
     apvts.state.setProperty("presetName", Presets::factory()[static_cast<size_t>(index)].name, nullptr);
+    apvts.state.setProperty("presetIsUser", false, nullptr);
 }
 
 const juce::String CP1AudioProcessor::getProgramName(int index)
