@@ -25,7 +25,7 @@ A professional, polyphonic analog-modeled software synthesizer built in C++ usin
 - Resizable window with an on-screen MIDI keyboard.
 
 **Presets**
-- Factory starters (also exposed as host programs) and user presets saved from the header.
+- Factory starters (also exposed as host programs) and user presets saved from the header. SAVE starts with the current preset's name and asks before overwriting; factory presets are saved as a copy.
 - User presets are stored as `.cp1preset` files in `~/Library/Application Support/CP1/Presets/`.
 
 ## Architecture & Code Map

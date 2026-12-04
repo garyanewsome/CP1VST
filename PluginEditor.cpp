@@ -269,9 +269,10 @@ CP1AudioProcessorEditor::CP1AudioProcessorEditor(
   presetBox.setTextWhenNothingSelected("- PRESET -");
   presetBox.setTooltip("Choose a factory or saved preset.");
   presetBox.onChange = [this] {
+    const int id = presetBox.getSelectedId();
     // Remember the choice in the plugin state so it survives the window being closed and reopened.
     audioProcessor.apvts.state.setProperty("presetName", presetBox.getItemText(presetBox.getSelectedItemIndex()), nullptr);
-    const int id = presetBox.getSelectedId();
+    audioProcessor.apvts.state.setProperty("presetIsUser", id > 1000, nullptr);
     const int nFactory = (int)Presets::factory().size();
     if (id >= 1 && id <= nFactory)
       Presets::applyFactory(audioProcessor, id - 1);
@@ -295,16 +296,7 @@ CP1AudioProcessorEditor::CP1AudioProcessorEditor(
   addAndMakeVisible(nextPresetButton);
   addAndMakeVisible(savePresetButton);
   refreshPresetList();
-  {
-    // Reselect the remembered preset (the editor is rebuilt every time the window opens).
-    const juce::String remembered = audioProcessor.apvts.state.getProperty("presetName").toString();
-    if (remembered.isNotEmpty())
-      for (int i = 0; i < presetBox.getNumItems(); ++i)
-        if (presetBox.getItemText(i) == remembered) {
-          presetBox.setSelectedItemIndex(i, juce::dontSendNotification);
-          break;
-        }
-  }
+  selectRememberedPreset();
 
   midiKeyboard.setColour(juce::MidiKeyboardComponent::keyDownOverlayColourId,
                          CyberLookAndFeel::magenta.withAlpha(0.7f));
@@ -365,6 +357,7 @@ CP1AudioProcessorEditor::CP1AudioProcessorEditor(
 
 CP1AudioProcessorEditor::~CP1AudioProcessorEditor() {
   stopTimer();
+  saveDialog.reset();
   setLookAndFeel(nullptr);
 }
 
@@ -406,23 +399,85 @@ void CP1AudioProcessorEditor::stepPreset(int delta) {
   }
 }
 
+// Reselect the remembered preset (the editor is rebuilt every time the window opens).
+// A user preset may share a factory preset's name, so prefer the matching kind.
+void CP1AudioProcessorEditor::selectRememberedPreset() {
+  const juce::String name = audioProcessor.apvts.state.getProperty("presetName").toString();
+  if (name.isEmpty()) return;
+  const bool isUser = audioProcessor.apvts.state.getProperty("presetIsUser");
+  int found = -1;
+  for (int i = 0; i < presetBox.getNumItems(); ++i)
+    if (presetBox.getItemText(i) == name) {
+      const bool sameKind = (presetBox.getItemId(i) > 1000) == isUser;
+      if (found < 0 || sameKind) found = i;
+      if (sameKind) break;
+    }
+  if (found >= 0) presetBox.setSelectedItemIndex(found, juce::dontSendNotification);
+}
+
 void CP1AudioProcessorEditor::promptSavePreset() {
-  auto *w = new juce::AlertWindow("Save preset", "Name this sound:",
-                                  juce::MessageBoxIconType::NoIcon, this);
-  w->addTextEditor("name", "My Patch");
+  // Read the processor state, not the combo box: it is what the project saves.
+  const auto& state = audioProcessor.apvts.state;
+  showSaveNameDialog(Presets::suggestedSaveName(state.getProperty("presetName").toString(),
+      state.getProperty("presetIsUser")),
+      "Name this sound:");
+}
+
+void CP1AudioProcessorEditor::showSaveDialog(
+  std::unique_ptr<juce::AlertWindow> dialog,
+  std::function<void(CP1AudioProcessorEditor&, juce::AlertWindow&, int)> onClose) {
+  saveDialog = std::move(dialog);
+  // The callback runs later, possibly after the editor or this dialog is gone.
+  juce::Component::SafePointer<CP1AudioProcessorEditor> editor(this);
+  juce::Component::SafePointer<juce::AlertWindow> window(saveDialog.get());
+  saveDialog->enterModalState(true, juce::ModalCallbackFunction::create([editor, window, onClose](int result) {
+    if (editor == nullptr || window == nullptr) return;
+    window->setVisible(false);
+    onClose(*editor, *window, result);
+  }), false);
+}
+
+void CP1AudioProcessorEditor::showSaveNameDialog(const juce::String& name, const juce::String& message) {
+  auto w = std::make_unique<juce::AlertWindow>("Save preset", message, juce::MessageBoxIconType::NoIcon, this);
+  w->addTextEditor("name", name);
   w->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
   w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
-  w->enterModalState(
-      true, juce::ModalCallbackFunction::create(
-                [this, w](int result) {
-                  if (result == 1) {
-                    const auto name = w->getTextEditorContents("name").trim();
-                    if (name.isNotEmpty() &&
-                        Presets::saveUser(audioProcessor, name))
-                      { audioProcessor.apvts.state.setProperty("presetName", name, nullptr); refreshPresetList(name); }
-                  }
-                }),
-      true);
+  auto* text = w->getTextEditor("name");
+  showSaveDialog(std::move(w), [](CP1AudioProcessorEditor& ed, juce::AlertWindow& win, int result) {
+    if (result != 1) return;
+    const auto typed = win.getTextEditorContents("name").trim();
+    const auto legal = juce::File::createLegalFileName(typed).trim();
+    const auto existing = Presets::findUser(legal);
+    if (legal.isEmpty())
+      ed.showSaveNameDialog(typed, "Please enter a name:");
+    else if (existing != juce::File())
+      ed.confirmOverwrite(existing.getFileNameWithoutExtension());
+    else if (Presets::isFactoryName(legal))
+      ed.showSaveNameDialog(typed, "That is a factory preset. Choose another name:");
+    else
+      ed.savePresetAs(legal);
+  });
+  text->selectAll();   // typing replaces the suggestion
+}
+
+void CP1AudioProcessorEditor::confirmOverwrite(const juce::String& existingName) {
+  auto w = std::make_unique<juce::AlertWindow>("Overwrite preset?",
+      "\"" + existingName + "\" already exists. Replace it with the current sound?",
+      juce::MessageBoxIconType::QuestionIcon, this);
+  // No Return shortcut: pressing it twice must not overwrite by accident.
+  w->addButton("Overwrite", 1);
+  w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+  showSaveDialog(std::move(w), [existingName](CP1AudioProcessorEditor& ed, juce::AlertWindow&, int result) {
+    if (result == 1) ed.savePresetAs(existingName);
+    else ed.showSaveNameDialog(existingName, "Name this sound:");
+  });
+}
+
+void CP1AudioProcessorEditor::savePresetAs(const juce::String& name) {
+  if (! Presets::saveUser(audioProcessor, name)) return;
+  audioProcessor.apvts.state.setProperty("presetName", name, nullptr);
+  audioProcessor.apvts.state.setProperty("presetIsUser", true, nullptr);
+  refreshPresetList(name);
 }
 
 void CP1AudioProcessorEditor::timerCallback() {
